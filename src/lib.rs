@@ -3,8 +3,9 @@
 //! Modules:
 //!
 //! * [`context`] — the saved CPU state of a task (`Context`) and the
-//!   x86_64 `switch()` that swaps one task's registers/stack for
-//!   another's. This is the only hardware-specific part.
+//!   `switch()` that swaps one task's registers/stack for another's
+//!   (x86_64 and riscv64 — one file, one shape, different registers).
+//!   This is the only hardware-specific part.
 //! * [`task`] — a [`Task`]: id, state, priority, entry point, stack,
 //!   saved context, accounting.
 //! * [`scheduler`] — the [`Scheduler`]: priority-ordered round-robin
@@ -54,6 +55,13 @@ pub use context::{
     enter, prepare_initial_stack, prepare_ring3_stack, ring3_iretq_stub, switch, Context,
     Ring3Frame, RING3_STACK_SLOTS,
 };
+/// The riscv64 stack layout + `sscratch` offset (Phase 2 of the
+/// RISC-V port): the layout function compiles for host tests too,
+/// so a drift fails a host test instead of wedging a boot.
+#[cfg(any(test, target_arch = "riscv64"))]
+pub use context::{
+    prepare_initial_stack_riscv, RISCV_INITIAL_STACK_SLOTS, RISCV_TRAP_FRAME_OFFSET,
+};
 pub use scheduler::{Scheduler, TickOutcome};
-pub use task::{Task, TaskId, TaskState};
+pub use task::{OpenFile, Task, TaskId, TaskState, FIRST_FD, MAX_OPEN_FILES};
 pub use timer::{Timer, TICK_HZ, TIMESLICE_MS};

@@ -9,6 +9,27 @@
 //! those registers (or does not care about them), exactly as with any
 //! ordinary function call.
 //!
+//! # The riscv64 context (Phase 2 of the RISC-V port)
+//!
+//! The same shape, different registers: the RISC-V ABI's callee-saved
+//! set is `s0`–`s11` (twelve registers, not six) plus `ra`, and the
+//! stack pointer is `sp`. The riscv [`Context`] is `sp` at offset 0,
+//! `ra`, `s0`–`s11`, and a `trap_frame` pointer (the `sscratch`
+//! value while the task runs — the trap entry swaps it on entry, and
+//! `switch()`/`enter()` re-establish it from the incoming task's
+//! context, so no arch state is ever held across a suspendable call:
+//! the Batch 12 lesson, one register over). The riscv `switch()` is
+//! the same stack-based push/store/load/pop/`ret` sequence with those
+//! registers, and [`prepare_initial_stack_riscv_raw`] lays out the
+//! matching 13-slot initial frame.
+//!
+//! The riscv stack-layout function compiles for host tests too
+//! (`cfg(any(test, target_arch = "riscv64"))`): the riscv `switch`
+//! asm cannot execute on the host, so a layout drift must fail a
+//! host test, the way the x86 round-trip tests caught the Batch 7
+//! wedge. The riscv `switch`/`enter` asm itself is verified by
+//! disassembly, not by execution.
+//!
 //! # How `switch()` works
 //!
 //! `switch(from, to)` is the classic stack-based switch:
@@ -48,6 +69,7 @@ pub const INITIAL_RFLAGS: u64 = 0x202;
 /// a memory operand, the rest is saved/restored with push/pop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
+#[cfg(not(target_arch = "riscv64"))]
 pub struct Context {
     /// Stack pointer. Offset 0 — the only field `switch()` addresses.
     pub rsp: u64,
@@ -62,10 +84,102 @@ pub struct Context {
     pub rflags: u64,
 }
 
+/// Saved CPU state of one task, riscv64 (Phase 2 of the RISC-V
+/// port). `#[repr(C)]` so the field layout is fixed and documented;
+/// `switch()` only touches `sp` (offset 0) via a memory operand and
+/// `trap_frame` (offset [`RISCV_TRAP_FRAME_OFFSET`]) to set
+/// `sscratch`, the rest is saved/restored with explicit stores/loads.
+///
+/// The callee-saved set is the RISC-V ABI's: `s0`–`s11` (twelve
+/// registers — twice x86's six) plus `ra`. Caller-saved registers
+/// (`t0`–`t6`, `a0`–`a7`) are *not* saved, for the same reason as
+/// on x86: a switch only ever happens at a call to `switch()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+#[cfg(target_arch = "riscv64")]
+pub struct Context {
+    /// Stack pointer. Offset 0 — the only field `switch()` addresses
+    /// to swap stacks.
+    pub sp: u64,
+    /// Return address: entry point on first run (bookkeeping — the
+    /// real first-run return address is the `ra` slot on the initial
+    /// stack, see [`prepare_initial_stack_riscv_raw`]), resume
+    /// address after.
+    pub ra: u64,
+    pub s0: u64,
+    pub s1: u64,
+    pub s2: u64,
+    pub s3: u64,
+    pub s4: u64,
+    pub s5: u64,
+    pub s6: u64,
+    pub s7: u64,
+    pub s8: u64,
+    pub s9: u64,
+    pub s10: u64,
+    pub s11: u64,
+    /// Trap-frame pointer for this task: the `sscratch` value while
+    /// it runs (the trap entry swaps it on entry to find the frame).
+    /// Set by the kernel after creating the task; 0 means "no task
+    /// frame yet" (the boot context, which uses the kernel's static
+    /// boot trap frame). The `switch()`/`enter()` asm loads this
+    /// from the incoming context — see
+    /// [`RISCV_TRAP_FRAME_OFFSET`].
+    pub trap_frame: u64,
+    /// The `satp` root for this task (Phase 9, per-process page
+    /// tables): the physical address of the task's own Sv39 root
+    /// table. 0 for a kernel task — the switch path then loads the
+    /// shared kernel root instead. The switch wrappers in the
+    /// kernel (not the `switch()` asm) read this: the asm only
+    /// touches `sp` and `trap_frame`, so appending the field here
+    /// leaves offset 112 untouched (see
+    /// [`RISCV_SATP_ROOT_OFFSET`]). A user task's root maps the
+    /// kernel supervisor-only plus ONLY that task's user pages;
+    /// a kernel task's 0 means "the kernel root, which maps
+    /// everything the kernel needs and no user pages at all".
+    pub satp_root: u64,
+}
+
+/// Byte offset of `trap_frame` in the riscv [`Context`]: `sp`@0,
+/// `ra`@8, `s0`..`s11`@16..112, `trap_frame`@112. The riscv
+/// `switch()`/`enter()` asm loads it from the incoming context to
+/// set `sscratch`. Pinned by a compile-time assertion on riscv64
+/// (below) and by a host test on the constant's value, so a field
+/// reorder that forgets the asm fails loudly instead of switching
+/// into a trap frame that belongs to another task.
+#[cfg(any(test, target_arch = "riscv64"))]
+pub const RISCV_TRAP_FRAME_OFFSET: usize = 14 * 8;
+
+/// Byte offset of `satp_root` in the riscv [`Context`]: the slot
+/// after `trap_frame` (offset 120). The kernel's switch wrappers
+/// read it to load the incoming task's page table; the asm never
+/// touches it, so it is pinned by a host test on the constant's
+/// value and a compile-time assertion on riscv64, the same way
+/// `trap_frame` is — a field reorder that moves it must fail
+/// loudly, not silently load the wrong task's table.
+#[cfg(any(test, target_arch = "riscv64"))]
+pub const RISCV_SATP_ROOT_OFFSET: usize = 15 * 8;
+
+// The offset above must match the struct: a drift here would make
+// `switch()` load `sscratch` from the wrong slot (another task's
+// frame, or a register value) — silent corruption on the first
+// preemption, not a clean fault.
+#[cfg(target_arch = "riscv64")]
+const _: () = assert!(
+    core::mem::offset_of!(Context, trap_frame) == RISCV_TRAP_FRAME_OFFSET
+);
+#[cfg(target_arch = "riscv64")]
+const _: () = assert!(
+    core::mem::offset_of!(Context, satp_root) == RISCV_SATP_ROOT_OFFSET
+);
+#[cfg(target_arch = "riscv64")]
+const _: () = assert!(core::mem::offset_of!(Context, sp) == 0);
+
 impl Context {
     /// A fresh context for a task whose stack has already been prepared
     /// by [`prepare_initial_stack`]. `initial_rsp` is the value that
     /// function returned; `entry` is the task's entry point.
+    #[cfg(not(target_arch = "riscv64"))]
     pub fn new(entry: u64, initial_rsp: u64) -> Self {
         Context {
             rsp: initial_rsp,
@@ -79,8 +193,42 @@ impl Context {
             rflags: INITIAL_RFLAGS,
         }
     }
+
+    /// A fresh context for a riscv64 task whose stack has already
+    /// been prepared by [`prepare_initial_stack_riscv_raw`].
+    /// `initial_sp` is the value that function returned; `entry`
+    /// is the task's entry point (stored in `ra` as bookkeeping —
+    /// the real first-run return address is the `ra` slot on the
+    /// initial stack). `trap_frame` starts at 0: the kernel sets it
+    /// to the task's trap frame after creating the task, before the
+    /// task can ever trap. `satp_root` starts at 0 too: the kernel
+    /// sets it to the task's own page-table root for a user task
+    /// (Phase 9), and leaves it 0 for a kernel task, which runs
+    /// under the shared kernel root.
+    #[cfg(target_arch = "riscv64")]
+    pub fn new(entry: u64, initial_sp: u64) -> Self {
+        Context {
+            sp: initial_sp,
+            ra: entry,
+            s0: 0,
+            s1: 0,
+            s2: 0,
+            s3: 0,
+            s4: 0,
+            s5: 0,
+            s6: 0,
+            s7: 0,
+            s8: 0,
+            s9: 0,
+            s10: 0,
+            s11: 0,
+            trap_frame: 0,
+            satp_root: 0,
+        }
+    }
 }
 
+#[cfg(not(target_arch = "riscv64"))]
 impl Default for Context {
     fn default() -> Self {
         Context {
@@ -93,6 +241,30 @@ impl Default for Context {
             r14: 0,
             r15: 0,
             rflags: INITIAL_RFLAGS,
+        }
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+impl Default for Context {
+    fn default() -> Self {
+        Context {
+            sp: 0,
+            ra: 0,
+            s0: 0,
+            s1: 0,
+            s2: 0,
+            s3: 0,
+            s4: 0,
+            s5: 0,
+            s6: 0,
+            s7: 0,
+            s8: 0,
+            s9: 0,
+            s10: 0,
+            s11: 0,
+            trap_frame: 0,
+            satp_root: 0,
         }
     }
 }
@@ -131,6 +303,7 @@ pub const INITIAL_STACK_SLOTS: usize = 8;
 ///
 /// `stack` must point at `stack_size` writable bytes of task-stack
 /// memory that no other task is using.
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn prepare_initial_stack_raw(
     stack: *mut u8,
     stack_size: usize,
@@ -160,12 +333,103 @@ pub unsafe fn prepare_initial_stack_raw(
     Some(rsp as u64)
 }
 
+/// The riscv64 `prepare_initial_stack_raw`: the same name and
+/// contract as the x86 one, over the riscv layout (see
+/// [`prepare_initial_stack_riscv_raw`]). `Task::prepare_stack`
+/// calls this, so the scheduler's task creation is arch-dispatched
+/// by the target, and host tests drive the riscv layout function
+/// directly (it compiles for host tests too).
+#[cfg(target_arch = "riscv64")]
+pub unsafe fn prepare_initial_stack_raw(
+    stack: *mut u8,
+    stack_size: usize,
+    entry: u64,
+) -> Option<u64> {
+    unsafe { prepare_initial_stack_riscv_raw(stack, stack_size, entry) }
+}
+
 /// Safe wrapper over [`prepare_initial_stack_raw`] for a `&mut [u8]`
 /// stack buffer (the form host tests and kernel stack allocation use).
 pub fn prepare_initial_stack(stack: &mut [u8], entry: u64) -> Option<u64> {
     let len = stack.len();
     let ptr = stack.as_mut_ptr();
     unsafe { prepare_initial_stack_raw(ptr, len, entry) }
+}
+
+/// Number of `u64` slots [`prepare_initial_stack_riscv_raw`] lays out
+/// on a new riscv64 task's stack: `ra` (the entry address, the `ret`
+/// target) + the twelve zeroed callee-saved registers `s0`–`s11`.
+///
+/// No padding slot is needed (unlike the x86
+/// [`INITIAL_STACK_SLOTS`]): 13 slots is 104 bytes, 8 mod 16, so
+/// after `switch()` pops the frame and adds 104, `sp` lands back on
+/// the 16-aligned stack top — the RISC-V ABI entry alignment
+/// (`sp` 16-byte aligned at function entry). 13 is odd, so the
+/// arithmetic works out; the x86 layout needed a pad because 8 is
+/// even.
+#[cfg(any(test, target_arch = "riscv64"))]
+pub const RISCV_INITIAL_STACK_SLOTS: usize = 13;
+
+/// Lay out a new riscv64 task's stack so the first `switch()` to it
+/// lands in its entry point.
+///
+/// The stack grows down from `stack_top` (one past the last byte).
+/// Slots are written low-to-high as `ra = entry, s0..s11 = 0` — the
+/// same order `switch()` loads them in — so after `switch()` loads
+/// this `sp` and pops the thirteen registers, `ret` jumps to
+/// `entry` with `sp` at the 16-aligned `stack_top` (see
+/// [`RISCV_INITIAL_STACK_SLOTS`]).
+///
+/// Compiles for host tests too (`cfg(any(test, target_arch =
+/// "riscv64"))`): the riscv `switch()` asm cannot execute on the
+/// host, so this layout function — and the tests below over it —
+/// are what catch a layout drift before it wedges a boot.
+///
+/// Returns the initial `sp` (to store in the task's `Context`), or
+/// `None` if the stack is too small (< 104 bytes, incl. alignment
+/// slack) or so misaligned that the laid-out stack would start
+/// below the buffer.
+///
+/// # Safety
+///
+/// `stack` must point at `stack_size` writable bytes of task-stack
+/// memory that no other task is using.
+#[cfg(any(test, target_arch = "riscv64"))]
+pub unsafe fn prepare_initial_stack_riscv_raw(
+    stack: *mut u8,
+    stack_size: usize,
+    entry: u64,
+) -> Option<u64> {
+    if stack_size < RISCV_INITIAL_STACK_SLOTS * 8 || stack.is_null() {
+        return None;
+    }
+    // 16-byte-align the top down, then reserve the slots. The
+    // laid-out stack must start inside the buffer: a small,
+    // misaligned buffer could otherwise push `sp` below `stack`.
+    let top = (stack as usize + stack_size) & !0xF;
+    let rsp = top.checked_sub(RISCV_INITIAL_STACK_SLOTS * 8)?;
+    if rsp < stack as usize {
+        return None;
+    }
+    let slots = rsp as *mut u64;
+    unsafe {
+        // slots[0] = ra = entry (the ret target);
+        // slots[1..13] = s0..s11 = 0.
+        slots.add(0).write(entry);
+        for i in 1..RISCV_INITIAL_STACK_SLOTS {
+            slots.add(i).write(0);
+        }
+    }
+    Some(rsp as u64)
+}
+
+/// Safe wrapper over [`prepare_initial_stack_riscv_raw`] for a
+/// `&mut [u8]` stack buffer (the form host tests use).
+#[cfg(any(test, target_arch = "riscv64"))]
+pub fn prepare_initial_stack_riscv(stack: &mut [u8], entry: u64) -> Option<u64> {
+    let len = stack.len();
+    let ptr = stack.as_mut_ptr();
+    unsafe { prepare_initial_stack_riscv_raw(ptr, len, entry) }
 }
 
 /// The five words the CPU pops on `iretq` when returning to ring 3,
@@ -350,11 +614,70 @@ pub unsafe extern "C" fn switch(from: *mut Context, to: *const Context) {
     );
 }
 
-/// Non-x86_64 fallback: context switching is not implemented.
-#[cfg(not(target_arch = "x86_64"))]
+/// Non-x86_64/riscv64 fallback: context switching is not implemented.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
 pub unsafe fn switch(from: *mut Context, to: *const Context) {
     let _ = (from, to);
-    unimplemented!("rustos-scheduler context switch is x86_64-only");
+    unimplemented!("rustos-scheduler context switch is x86_64/riscv64-only");
+}
+
+/// The riscv64 `switch()`: the same stack-based switch as x86, with
+/// the RISC-V ABI's callee-saved set (`ra` + `s0`–`s11`, thirteen
+/// slots — see [`prepare_initial_stack_riscv_raw`]) and one extra
+/// step x86 does not need: after loading the incoming task's `sp`,
+/// it loads the incoming task's `trap_frame` and writes it to
+/// `sscratch`, so the next trap on this hart finds the incoming
+/// task's frame. The Batch 12 lesson, applied here: `sscratch` is
+/// re-established by the switch itself, per task — no arch state is
+/// ever held across the suspendable call.
+///
+/// Naked, like the x86 one: the entire contract is the exact stack
+/// layout, and a compiler prologue would shift the saved `sp` by a
+/// slot (the Batch 7 wedge, one arch over). The arguments arrive in
+/// `a0`/`a1` under the C ABI and are read directly; there are no
+/// register operands, so the compiler emits nothing around the asm.
+/// `t0` is a scratch: it is caller-saved, and the incoming task's
+/// caller-saved registers are dead at a switch boundary by the same
+/// contract that lets `switch()` not save them.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+pub unsafe extern "C" fn switch(from: *mut Context, to: *const Context) {
+    core::arch::naked_asm!(
+        "addi sp, sp, -104",
+        "sd ra, 0(sp)",
+        "sd s0, 8(sp)",
+        "sd s1, 16(sp)",
+        "sd s2, 24(sp)",
+        "sd s3, 32(sp)",
+        "sd s4, 40(sp)",
+        "sd s5, 48(sp)",
+        "sd s6, 56(sp)",
+        "sd s7, 64(sp)",
+        "sd s8, 72(sp)",
+        "sd s9, 80(sp)",
+        "sd s10, 88(sp)",
+        "sd s11, 96(sp)",
+        "sd sp, 0(a0)",
+        "ld sp, 0(a1)",
+        "ld t0, {trap_off}(a1)",
+        "csrw sscratch, t0",
+        "ld ra, 0(sp)",
+        "ld s0, 8(sp)",
+        "ld s1, 16(sp)",
+        "ld s2, 24(sp)",
+        "ld s3, 32(sp)",
+        "ld s4, 40(sp)",
+        "ld s5, 48(sp)",
+        "ld s6, 56(sp)",
+        "ld s7, 64(sp)",
+        "ld s8, 72(sp)",
+        "ld s9, 80(sp)",
+        "ld s10, 88(sp)",
+        "ld s11, 96(sp)",
+        "addi sp, sp, 104",
+        "ret",
+        trap_off = const RISCV_TRAP_FRAME_OFFSET,
+    );
 }
 
 /// Enter a task's context without saving the current one: load `rsp`
@@ -392,11 +715,47 @@ pub unsafe extern "C" fn enter(to: *const Context) -> ! {
     );
 }
 
-/// Non-x86_64 fallback: context switching is not implemented.
-#[cfg(not(target_arch = "x86_64"))]
+/// Non-x86_64/riscv64 fallback: context switching is not implemented.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
 pub unsafe fn enter(to: *const Context) -> ! {
     let _ = to;
-    unimplemented!("rustos-scheduler context switch is x86_64-only");
+    unimplemented!("rustos-scheduler context switch is x86_64/riscv64-only");
+}
+
+/// The riscv64 `enter()`: the second half of [`switch`] — load `sp`
+/// from `to`, set `sscratch` from `to`'s `trap_frame`, pop the
+/// callee-saved registers, `ret` into the task. For a task that has
+/// never run, `ret` lands in its entry point (see
+/// [`prepare_initial_stack_riscv_raw`]); for a resumed task, right
+/// after its own `switch()` call.
+///
+/// Naked, like [`switch`]: it reads `sp` values `switch()` wrote,
+/// so the same no-prologue guarantee applies. The target arrives in
+/// `a0` under the C ABI.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+pub unsafe extern "C" fn enter(to: *const Context) -> ! {
+    core::arch::naked_asm!(
+        "ld sp, 0(a0)",
+        "ld t0, {trap_off}(a0)",
+        "csrw sscratch, t0",
+        "ld ra, 0(sp)",
+        "ld s0, 8(sp)",
+        "ld s1, 16(sp)",
+        "ld s2, 24(sp)",
+        "ld s3, 32(sp)",
+        "ld s4, 40(sp)",
+        "ld s5, 48(sp)",
+        "ld s6, 56(sp)",
+        "ld s7, 64(sp)",
+        "ld s8, 72(sp)",
+        "ld s9, 80(sp)",
+        "ld s10, 88(sp)",
+        "ld s11, 96(sp)",
+        "addi sp, sp, 104",
+        "ret",
+        trap_off = const RISCV_TRAP_FRAME_OFFSET,
+    );
 }
 
 #[cfg(test)]
@@ -649,5 +1008,85 @@ mod tests {
         // ran exactly once, and it was abandoned (it never returns).
         assert_eq!(ROUNDS_C.load(core::sync::atomic::Ordering::SeqCst), 1);
         assert_ne!(unsafe { CTX_MAIN_C.rsp }, 0);
+    }
+
+    // RISC-V stack-layout tests (Phase 2 of the RISC-V port).
+    //
+    // The riscv `switch()` asm cannot execute on the host, so these
+    // tests over `prepare_initial_stack_riscv_raw` are what catch a
+    // layout drift before it wedges a boot — the same role the x86
+    // round-trip tests above play for the x86 layout. The `switch`
+    // asm itself is verified by disassembly (see the Phase 2 gate),
+    // not by execution.
+
+    #[test]
+    fn riscv_prepare_stack_lays_out_ra_then_callee_saved() {
+        // A u64-backed buffer so the stack is at least 8-byte aligned.
+        let mut stack = [0u64; 512];
+        let buf = unsafe {
+            core::slice::from_raw_parts_mut(stack.as_mut_ptr() as *mut u8, 512 * 8)
+        };
+        let top = buf.as_ptr() as usize + buf.len();
+        let entry: u64 = 0x8020_1000;
+        let sp = prepare_initial_stack_riscv(buf, entry).expect("stack big enough");
+        // sp is 16-aligned top minus 13 slots.
+        let aligned_top = top & !0xF;
+        assert_eq!(sp as usize, aligned_top - 13 * 8);
+        // Slots, low to high: ra = entry, then s0..s11 = 0.
+        let slots = unsafe { core::slice::from_raw_parts(sp as *const u64, 13) };
+        assert_eq!(slots[0], entry);
+        assert_eq!(slots[1..13], [0; 12]);
+        // After switch() pops 13 regs and adds 104, sp is back at
+        // the 16-aligned top: the RISC-V ABI entry alignment (sp
+        // 16-byte aligned when control reaches the entry point).
+        let sp_after_ret = sp as usize + 13 * 8;
+        assert_eq!(sp_after_ret, aligned_top);
+        assert_eq!(sp_after_ret % 16, 0);
+    }
+
+    #[test]
+    fn riscv_prepare_stack_rejects_tiny_stacks() {
+        let mut small = [0u8; 64];
+        assert_eq!(prepare_initial_stack_riscv(&mut small, 0x1000), None);
+        let mut empty: [u8; 0] = [];
+        assert_eq!(prepare_initial_stack_riscv(&mut empty, 0x1000), None);
+        // Exactly 104 bytes is enough — but only when the buffer
+        // starts 8 mod 16, so the 16-aligned top minus 104 lands
+        // exactly on the buffer start. A 104-byte buffer starting
+        // 16-aligned cannot hold the 13 aligned slots: the top
+        // aligns down 8 and the laid-out stack would start below
+        // the buffer, so it is rejected instead of writing below
+        // it. (104 is 8 mod 16 — the mirror of the x86 case, where
+        // 64 is 0 mod 16 and the exactly-fitting buffer starts
+        // 16-aligned.)
+        #[repr(align(16))]
+        struct Aligned104([u8; 104]);
+        let mut exact = Aligned104([0u8; 104]);
+        assert_eq!(prepare_initial_stack_riscv(&mut exact.0, 0x1000), None);
+        // A 104-byte window starting 8 mod 16 fits exactly.
+        let mut backing = [0u64; 14];
+        let base = backing.as_mut_ptr() as usize;
+        let offset = if base.is_multiple_of(16) { 8 } else { 0 };
+        let raw = backing.as_mut_ptr() as *mut u8;
+        let window = unsafe { core::slice::from_raw_parts_mut(raw.add(offset), 104) };
+        assert_eq!(window.as_ptr() as usize % 16, 8);
+        assert!(prepare_initial_stack_riscv(window, 0x1000).is_some());
+    }
+
+    #[test]
+    fn riscv_stack_slots_and_trap_frame_offset_match_layout() {
+        // 13 slots: ra + s0..s11. The offset constant is what the
+        // riscv switch/enter asm loads `sscratch` from — a drift
+        // here would switch into the wrong task's trap frame.
+        assert_eq!(RISCV_INITIAL_STACK_SLOTS, 13);
+        assert_eq!(RISCV_TRAP_FRAME_OFFSET, 14 * 8);
+        assert_eq!(RISCV_TRAP_FRAME_OFFSET, 112);
+        // The per-task page-table root sits in the slot after the
+        // trap frame: 120. The switch wrappers read it to load
+        // the incoming task's `satp`; a drift here would load the
+        // wrong task's table (or a register value as a table).
+        assert_eq!(RISCV_SATP_ROOT_OFFSET, 15 * 8);
+        assert_eq!(RISCV_SATP_ROOT_OFFSET, 120);
+        assert_eq!(RISCV_SATP_ROOT_OFFSET, RISCV_TRAP_FRAME_OFFSET + 8);
     }
 }
